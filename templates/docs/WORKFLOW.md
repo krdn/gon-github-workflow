@@ -11,16 +11,19 @@
 
 start가 Git 초기화, 원격 저장소, 첫 이슈·Milestone·Project 연결, 구성 커밋·푸시를 수행한다.
 새 저장소는 기본 public이며 필요할 때 `--visibility private`을 지정할 수 있다. 기존 공개 범위는 보존한다.
+`--master-project` 또는 `GON_WORKFLOW_MASTER_PROJECT` 환경변수를 지정하면 전 저장소 통합 큐(`Gon AI Work Queue` #26, `PVT_kwHOAFQaJs4BwRMP`) 등 마스터 Project를 `gh project link`로 함께 연결한다(미지정·원격 프로젝트 부재 시 경고만 남기고 건너뜀).
 `gon-workflow ready .`로 원격 커밋과 연결을 확인한다. URL은 `.github/project-setup.json`에 있다.
 
 AI 조사·계획·구현은 구성 완료 후 이 프로젝트에서 별도로 요청한다.
 그때 `docs/start-context.json`에 목표, 공식 출처와 확인 내용, 기술 선택, 실제 checked_at을 기록한다.
 status를 reviewed로 바꾸고 `gon-workflow implementation-ready .`로 24시간 이내 조사 기록을 확인한다.
 이 검사는 출처의 진실성·기술 호환성·AI 실행 성공을 증명하지 않는다.
-첫 이슈의 목표를 구체화하고, 큰 작업은 하위 이슈와 의존 관계를 사용한다.
+첫 이슈의 목표를 구체화하고, 큰 작업과 선행 차단은 GitHub 네이티브 `sub_issues`·`blocked_by` API를 우선 사용해 `followup`·`status:blocked` 라벨과 함께 관리한다.
+이슈 작성에는 구조화된 YAML Issue Forms(`ai-task.yml`·`bug-report.yml`, 기존 `task.yml` 호환 유지)를 사용한다.
 이슈에는 type:feature·type:bug·type:docs·type:research·type:maintenance 중 맞는 종류를 붙인다.
-AI 작업 기억·재개에는 상호 배타 상태 라벨(`status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`)과 `prio:high`·`prio:low`·`followup`·`needs-decision`을 함께 사용한다(`priority:high`·`needs:input`·`workflow:ai` 보조 라벨 병행 가능). 일반 진행 보기는 Project를 함께 활용한다.
-새 공개 저장소의 main은 PR·configuration 검사·리뷰 대화 해결을 요구하며 강제 푸시·삭제를 차단한다.
+AI 작업 기억·재개에는 상호 배타 상태 라벨(`status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`)과 `prio:high`·`prio:low`·`followup`·`needs-decision`을 함께 사용한다(`priority:high`·`needs:input`·`workflow:ai` 보조 라벨 병행 가능). 일반 진행 보기와 전 저장소 큐는 저장소 Project 및 `Gon AI Work Queue`(#26, `PVT_kwHOAFQaJs4BwRMP`)를 함께 활용한다.
+`start`·`upgrade`는 원격 저장소에 `delete_branch_on_merge: true`를 비파괴로 적용한다. 신규 생성 저장소에는 빈 Wiki 비활성화(`has_wiki: false`)를 함께 적용해 문서를 `docs/`로 단일화하며, 기존 저장소의 Wiki는 보존한다.
+새 공개 저장소의 main은 PR·configuration 검사·리뷰 대화 해결을 요구하며 강제 푸시·삭제를 차단한다. 기존 공개 저장소에 브랜치 보호·Ruleset이 전혀 없을 때는 `protect-default-branch`(`deletion`·`non_fast_forward`) 안전 Ruleset만 추가하며, 기존 `main-pr-and-ci` 등 보호/Ruleset은 덮어쓰지 않고 비공개 저장소·HTTP 403은 경고 후 건너뛴다.
 
 ## Claude·Codex 권한 설정
 
@@ -62,7 +65,7 @@ gon-workflow resume . --issue https://github.com/{{REPO}}/issues/N \
 1. 이슈: 목표·수용 기준·범위·검증 방법을 기록한다.
 2. 큰 기능: `docs/`에 명세와 계획을 쓰고 이슈에서 연결한다.
 3. 버그: 재현 → 원인 → 수정 → 원래 증상 재검증을 구분한다.
-4. 작업 브랜치와 PR에서 구현하고 CI·필요한 리뷰를 확인한다.
+4. 작업 브랜치와 PR에서 구현하고 CI·필요한 리뷰를 확인한다. CI 실패 시 원시 로그 전체를 긁기 전에 Actions Job Summary(`$GITHUB_STEP_SUMMARY`에 기록된 실패 테스트명·핵심 오류 tail·재현 명령)를 먼저 확인한다.
 5. 배포: 프로젝트의 실제 Actions·Environment·Release 경로를 사용한다.
 6. 마무리: 변경 SHA, 검사 결과, 이슈/PR/배포 링크와 다음 행동을 요약한다.
 
@@ -81,7 +84,7 @@ gon-workflow resume . --issue https://github.com/{{REPO}}/issues/N \
 - 기존 구현·검증과 남은 변경을 분리한다. 이미 동작하는 기능을 신규 구현으로 계산하지 않는다.
 - 사용자가 확인할 결과별 이슈와 공통 서비스 이슈를 나누고, 각 동작의 구현·수용 책임을 한 곳에 지정한다. 후속 이관 항목에는 받는 이슈를 연결한다.
 - 기존 미통합 PR이 있으면 후속 구현의 기준 브랜치·SHA와 통합 조건부터 정한다. 완료·수용·merge가 확인되지 않은 기준선을 완료로 가정하지 않는다.
-- native 하위 이슈와 blocked-by를 등록·재조회하고 누락·중복·순환을 확인한다. 지원되지 않으면 본문 링크로 대체하고 native 미적용을 표시한다.
+- GitHub 네이티브 `sub_issues`와 `blocked_by` API를 우선 등록·재조회해 누락·중복·순환을 확인하고, `followup`·`status:blocked` 라벨과 함께 관리한다. 지원되지 않을 때만 본문 링크로 대체하고 native 미적용을 표시한다.
 - 선행 조건은 이슈 종료·검증·통합·사용자 수용 중 무엇이 필요한지 명시한다. not_planned 종료는 의존 기능이 완성됐다는 증거가 아니다.
 - 이슈별 변경 수용과 최종 통합 수용의 대상을 나눈다. fixture·조회·실제 동작의 증거도 구분한다. 외부 계약은 다수 후속 작업의 전제가 되기 전에 최소 검증한다.
 - 현재 명세와 다음 변경 목표를 구분하고, 구현 PR에서 관련 명세도 갱신한다. 변동하는 진행 상태는 GitHub에 유지한다.
