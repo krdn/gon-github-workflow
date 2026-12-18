@@ -29,23 +29,35 @@ PR 단계에서 중단돼도 같은 start 명령이 기존 브랜치·PR을 재�
 
 새 public 원격의 첫 푸시에는 기존 로컬 Git 커밋 이력도 포함된다.
 새 저장소 기본값은 public이다. 명시적인 `--visibility private`과 기존 저장소의 공개 범위는 존중한다.
-공개 저장소에서는 [GitHub Free의 브랜치 보호](https://docs.github.com/en/rest/branches/branch-protection)를 사용할 수 있다.
+공개 저장소에서는 [GitHub Free의 브랜치 보호](https://docs.github.com/en/rest/branches/branch-protection)와 Repository Rulesets를 사용할 수 있다.
 
 표준 라벨의 이름·색·한국어 설명과 정리 대상은 중앙 [labels.json](../labels.json)에서 관리한다.
 분류·보조 라벨 8개(`labels`)와 AI 작업 기억·재개용 표준 라벨 8개(`ai_standard_labels`: `status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`·`prio:high`·`prio:low`·`followup`·`needs-decision`)로 구성한다.
 `start`는 분류·보조 라벨을 구성하고 누락된 AI 표준 라벨 8개를 비파괴로 보충한다. 이번 버전으로 새로 만든 저장소에만 미사용 기본 라벨 정리를 최초 한 번 적용한다.
 AI 표준 라벨 동기화(`start`·`upgrade`·`sync-labels`)는 기존 저장소 라벨 전체를 페이지네이션까지 조회해 대소문자 무시로 비교한 뒤 누락된 항목만 생성하며, `--force`나 덮어쓰기(`PATCH`)·삭제(`DELETE`)를 수행하지 않는다.
 기존 저장소에 라벨만 보충할 때는 `gon-workflow sync-labels --repo OWNER/REPO`(또는 로컬 저장소 경로 지정, 미리보기는 `--dry-run`)를 실행한다.
-정리 완료 후 사용자가 같은 이름의 라벨을 다시 만들어도 삭제하지 않는다. 이전 버전의 생성 기록만 있으면 정리·저장소 옵션·보호 설정을 소급 적용하지 않는다.
+정리 완료 후 사용자가 같은 이름의 라벨을 다시 만들어도 삭제하지 않는다. 이전 버전의 생성 기록만 있으면 미사용 라벨 정리·토론·빈 Wiki 비활성화·엄격한 PR 보호 설정을 소급 적용하지 않는다.
 닫힌 이슈·PR까지 포함해 사용 여부를 조회하고, 조회 실패 시 해당 라벨을 삭제하지 않는다.
 [GitHub Issues API](https://docs.github.com/en/rest/issues/issues#list-repository-issues)는 PR도 반환하므로 과거 분류를 보존할 수 있다.
 일반 기존 저장소에 표준을 도입할 때는 기존 라벨을 삭제하지 않는다. 분류·보조 라벨 8개는 중앙 정책을 따르고, AI 표준 라벨 8개는 기존 라벨의 이름 대소문자·색·설명을 보존한 채 누락분만 추가한다.
 
+`start`와 `upgrade`는 모든 대상 저장소에 `delete_branch_on_merge: true`를 비파괴로 자동 적용한다(이미 `true`이면 유지).
+`start`에서 새로 만든 저장소에는 토론 활성화(`has_discussions: true`)와 빈 Wiki 비활성화(`has_wiki: false`)를 최초 한 번 함께 적용해 문서를 `docs/`로 단일화한다.
+**기존 저장소(`upgrade` 또는 이미 존재하는 저장소 대상 `start`)에서는 실제 Wiki 콘텐츠가 있을 수 있으므로 `has_wiki`를 임의로 끄지 않는다.**
 새로 만든 공개 저장소는 main에 PR, configuration CI 통과, 리뷰 대화 해결을 요구한다.
 관리자도 적용 대상이며 강제 푸시와 main 삭제를 막는다. 개인 저장소라 필수 승인 인원은 0명이다.
-토론과 병합 후 head 브랜치 자동 삭제를 켠다. 기존 보호 규칙이나 적용 이후의 사용자 변경은 덮어쓰지 않는다.
+기존 공개 저장소에 기본 브랜치 보호나 Ruleset이 전혀 없을 때는 `protect-default-branch`(`deletion`·`non_fast_forward`) 안전 Ruleset을 적용한다.
+기존 `main-pr-and-ci` 등 브랜치 보호·Ruleset이나 적용 이후의 사용자 변경은 절대 덮어쓰지 않는다.
+비공개 저장소이거나 GitHub Free 플랜·권한 제한으로 HTTP 403이 반환되면 오류로 중단하지 않고 경고 후 건너뛴다.
 GitHub 설정을 재조회해 적용을 확인한 뒤에만 성공으로 표시한다. 오류가 나면 같은 start로 재개한다.
-비공개를 명시한 경우 유료 플랜이 필요한 보호 설정은 자동 적용하지 않는다.
+
+### 통합 마스터 보드·이슈 관계·CI 요약
+
+- **전 저장소 통합 큐**: `Gon AI Work Queue`(#26, `PVT_kwHOAFQaJs4BwRMP`, `https://github.com/users/krdn/projects/26`, Status: `Todo / In Progress / In Review / Blocked / Done`, Priority: `High / Normal / Low`).
+- `gon-workflow start` 및 `upgrade`에 `--master-project <번호|OWNER/번호|URL>` 옵션 또는 `GON_WORKFLOW_MASTER_PROJECT` 환경변수를 지정하면 `gh project link`로 마스터 보드를 함께 연결한다. 기본값은 미지정이며, 다른 사용자의 저장소나 원격 프로젝트 부재·권한 실패 시에도 오류로 중단하지 않고 경고만 남기고 건너뛴다.
+- **작업 분해·차단 추적**: GitHub 네이티브 `sub_issues`·`blocked_by` API를 우선 사용하고 `followup`·`status:blocked` 라벨과 함께 관리한다.
+- **YAML Issue Forms**: `ai-task.yml`(목표·수용 기준·제외 범위·검증 명령·상위/선행 이슈 참조, 기본 라벨 `status:ready`)과 `bug-report.yml`(재현 절차·기대/실제 동작·영향 범위/로그·수용 기준, 기본 라벨 `bug`, `status:ready`)을 기본 제공하며 기존 `task.yml`을 보존한다.
+- **CI 실패 요약 우선 확인**: CI 워크플로는 통과·실패 요약(실패 테스트명·핵심 오류 tail·재현 명령)을 `$GITHUB_STEP_SUMMARY`에 기록한다. 실패 조사 시 원시 로그 전체보다 Job Summary를 먼저 확인한다.
 
 기존 이슈·Project·Milestone, Dependabot, 구성 CI는 계속 사용한다.
 Pages·Packages·배포·코드 스캔은 앱의 언어와 배포 대상이 정해진 뒤 구성한다. 공개가 모든 유료 기능을 활성화한다는 뜻은 아니다.

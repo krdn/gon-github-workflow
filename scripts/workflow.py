@@ -305,11 +305,22 @@ def implementation_ready(target):
     print('AI 작업 준비 확인: 구성 시 도구 확인 + 최근 도메인 조사 기록. AI 실행을 뜻하지 않습니다.')
 
 
-def start(root, target, repo, visibility='public'):
+def resolve_master_project_spec(master_project=None):
+    """CLI 인자 또는 GON_WORKFLOW_MASTER_PROJECT 환경변수에서 마스터 프로젝트 지정을 해석·검증한다."""
+    spec = master_project if master_project is not None else os.environ.get('GON_WORKFLOW_MASTER_PROJECT')
+    if spec is None or not str(spec).strip():
+        return None
+    from github_setup import parse_master_project
+    parse_master_project(spec)
+    return str(spec).strip()
+
+
+def start(root, target, repo, visibility='public', master_project=None):
     from github_setup import configure, preflight
+    master_spec = resolve_master_project_spec(master_project)
     metadata = preflight(target, repo)
     prepare_project(root, target, repo)
-    configure(target, repo, visibility, metadata)
+    configure(target, repo, visibility, metadata, master_project=master_spec)
 
 
 def ready(target):
@@ -474,11 +485,17 @@ def resolve_repo(target):
     raise ValueError('대상 GitHub 저장소를 확인할 수 없습니다. --repo OWNER/REPO를 지정하세요.')
 
 
-def upgrade(root, repo=None):
-    from github_setup import sync_ai_labels
+def upgrade(root, repo=None, master_project=None):
+    from github_setup import (
+        configure_repo_defaults,
+        configure_rulesets,
+        link_master_project,
+        sync_ai_labels,
+    )
     explicit = repo is not None
     if explicit:
         validate_repo(repo)
+    master_spec = resolve_master_project_spec(master_project)
     latest, changed = refresh(root, apply=True)
     target_repo = repo
     if target_repo is None:
@@ -487,11 +504,11 @@ def upgrade(root, repo=None):
             value = read_json(state_path).get('repo')
             if isinstance(value, str) and REPO_RE.fullmatch(value):
                 target_repo = value
-    label_sync = None
+    extras = {}
     if target_repo:
         try:
             result = sync_ai_labels(target_repo)
-            label_sync = {
+            extras['labels'] = {
                 'repo': result['repo'],
                 'status': 'ok',
                 'created': result['created'],
@@ -501,8 +518,36 @@ def upgrade(root, repo=None):
             if explicit:
                 raise
             print(f'경고: AI 표준 라벨 동기화 건너뜀 ({target_repo}): {error}', file=sys.stderr)
-            label_sync = {'repo': target_repo, 'status': 'warning', 'error': str(error)}
-    return latest, changed, label_sync
+            extras['labels'] = {'repo': target_repo, 'status': 'warning', 'error': str(error)}
+
+        repo_meta = None
+        try:
+            defaults = configure_repo_defaults(target_repo, is_new=False)
+            repo_meta = defaults['metadata']
+            extras['repo_defaults'] = {
+                'repo': defaults['repo'],
+                'status': defaults['status'],
+                'updated': defaults['updated'],
+                'delete_branch_on_merge': defaults['delete_branch_on_merge'],
+                'has_wiki': defaults['has_wiki'],
+            }
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if explicit:
+                raise
+            print(f'경고: 저장소 기본 설정 동기화 건너뜀 ({target_repo}): {error}', file=sys.stderr)
+            extras['repo_defaults'] = {'repo': target_repo, 'status': 'warning', 'error': str(error)}
+
+        try:
+            extras['ruleset'] = configure_rulesets(target_repo, metadata=repo_meta)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if explicit:
+                raise
+            print(f'경고: 기본 브랜치 안전 Ruleset 설정 건너뜀 ({target_repo}): {error}', file=sys.stderr)
+            extras['ruleset'] = {'repo': target_repo, 'status': 'warning', 'error': str(error)}
+
+        if master_spec:
+            extras['master_project'] = link_master_project(target_repo, master_spec)
+    return latest, changed, extras
 
 
 def sync_labels(target=None, repo=None, dry_run=False):
@@ -526,7 +571,10 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('check')
     p = commands.add_parser('upgrade')
-    p.add_argument('--repo', help='AI 표준 라벨을 함께 동기화할 대상 저장소 (OWNER/REPO, 미지정 시 중앙 저장소)')
+    p.add_argument('--repo', help='AI 표준 라벨·저장소 기본 설정을 함께 동기화할 대상 저장소 (OWNER/REPO, 미지정 시 중앙 저장소)')
+    p.add_argument('--master-project',
+                   help='대상 저장소를 함께 연결할 통합 마스터 Project (번호, OWNER/번호, 또는 URL. '
+                        '미지정 시 GON_WORKFLOW_MASTER_PROJECT 환경변수 사용)')
     p = commands.add_parser('sync-labels', help='대상 저장소에 누락된 AI 표준 라벨 8개를 비파괴 동기화')
     p.add_argument('path', nargs='?', type=Path, help='저장소 경로 (미지정 시 --repo 또는 현재 디렉터리 사용)')
     p.add_argument('--repo', help='대상 GitHub 저장소 (OWNER/REPO)')
@@ -541,6 +589,9 @@ def main():
     p.add_argument('--repo', required=True)
     p.add_argument('--visibility', choices=['private', 'public'], default='public',
                    help='새 저장소 공개 범위(기본 public). 기존 저장소는 변경하지 않습니다.')
+    p.add_argument('--master-project',
+                   help='저장소를 함께 연결할 통합 마스터 Project (번호, OWNER/번호, 또는 URL. '
+                        '미지정 시 GON_WORKFLOW_MASTER_PROJECT 환경변수 사용)')
     p = commands.add_parser('ready')
     p.add_argument('path', type=Path)
     p = commands.add_parser('implementation-ready')
@@ -562,10 +613,9 @@ def main():
         print(json.dumps({'changed': changed}, ensure_ascii=False))
         return 2 if changed else 0
     if args.command == 'upgrade':
-        _, changed, label_sync = upgrade(ROOT, args.repo)
+        _, changed, extras = upgrade(ROOT, args.repo, args.master_project)
         payload = {'changed': changed}
-        if label_sync is not None:
-            payload['labels'] = label_sync
+        payload.update(extras)
         print(json.dumps(payload, ensure_ascii=False))
         return 0
     if args.command == 'sync-labels':
@@ -578,7 +628,7 @@ def main():
             validate_review(ROOT)
         print('lock 검증 통과')
     elif args.command == 'start':
-        start(ROOT, args.path.absolute(), args.repo, args.visibility)
+        start(ROOT, args.path.absolute(), args.repo, args.visibility, args.master_project)
     elif args.command == 'ready':
         ready(args.path.resolve())
     elif args.command == 'implementation-ready':

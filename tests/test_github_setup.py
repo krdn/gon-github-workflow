@@ -47,14 +47,24 @@ class GitHubSetupTests(unittest.TestCase):
         self.upstreams = {}
         self.issue_url = 'https://github.com/owner/app/issues/1'
         self.protection = None
+        self.rulesets = []
         self.fail_protection = False
+        self.fail_protection_code = 'HTTP 503'
+        self.fail_rulesets = None
+        self.fail_master_link = False
         self.corrupt_protection = False
+        self.repo_patches = []
+        self.project_links = []
         self.metadata_template = {'full_name': 'owner/app', 'archived': False,
                                   'clone_url': 'https://github.com/owner/app.git',
                                   'ssh_url': 'git@github.com:owner/app.git',
                                   'html_url': 'https://github.com/owner/app',
                                   'default_branch': 'main', 'has_issues': True,
-                                  'has_discussions': False, 'private': True}
+                                  'has_discussions': False, 'has_wiki': True,
+                                  'delete_branch_on_merge': False, 'private': True}
+        env_clean = patch.dict(os.environ, {'GON_WORKFLOW_MASTER_PROJECT': ''})
+        env_clean.start()
+        self.addCleanup(env_clean.stop)
         intercept = patch.object(subprocess, 'run', side_effect=self.process)
         intercept.start()
         self.addCleanup(intercept.stop)
@@ -85,11 +95,13 @@ class GitHubSetupTests(unittest.TestCase):
             elif endpoint == 'repos/owner/app':
                 if self.metadata is None:
                     return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 404')
-                if method == 'PATCH': self.metadata.update(payload)
+                if method == 'PATCH':
+                    self.repo_patches.append(dict(payload))
+                    self.metadata.update(payload)
                 result = self.metadata
             elif endpoint.endswith('/protection'):
                 if self.fail_protection:
-                    return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 503')
+                    return SimpleNamespace(returncode=1, stdout='', stderr=self.fail_protection_code)
                 if method == 'PUT':
                     self.protection = payload
                     for name in ('enforce_admins', 'allow_force_pushes', 'allow_deletions', 'required_conversation_resolution'):
@@ -99,6 +111,17 @@ class GitHubSetupTests(unittest.TestCase):
                 if self.protection is None:
                     return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 404')
                 result = self.protection
+            elif urlparse(endpoint).path == 'repos/owner/app/rulesets':
+                if self.fail_rulesets:
+                    return SimpleNamespace(returncode=1, stdout='', stderr=self.fail_rulesets)
+                if method == 'GET':
+                    result = self.rulesets
+                elif method == 'POST':
+                    created = dict(payload, id=len(self.rulesets) + 1)
+                    self.rulesets.append(created)
+                    result = created
+                else:
+                    raise AssertionError(args)
             else:
                 resource = endpoint.split('/')[3].split('?')[0]
                 target = {'milestones': self.milestones, 'labels': self.labels, 'issues': self.issues}[resource]
@@ -134,7 +157,12 @@ class GitHubSetupTests(unittest.TestCase):
         elif args[1:3] == ['project', 'item-add']:
             self.items.append({'content': {'url': args[args.index('--url') + 1]}})
         elif args[1:3] == ['project', 'link']:
-            pass
+            number = args[3]
+            owner_arg = args[args.index('--owner') + 1]
+            repo_arg = args[args.index('--repo') + 1]
+            if self.fail_master_link and number != '1':
+                return SimpleNamespace(returncode=1, stdout='', stderr='project not found')
+            self.project_links.append((owner_arg, number, repo_arg))
         elif args[1:3] == ['issue', 'view']:
             result = {'url': args[3], 'milestone': {'title': '첫 AI 작업', 'number': 1}}
         elif args[1:3] == ['pr', 'list']:
@@ -383,21 +411,28 @@ class GitHubSetupTests(unittest.TestCase):
         setup.configure(self.target, 'owner/app', 'public', metadata)
         self.assertTrue(self.metadata['delete_branch_on_merge'])
         self.assertTrue(self.metadata['has_discussions'])
+        self.assertFalse(self.metadata['has_wiki'])
         self.assertEqual(self.protection['required_status_checks']['contexts'], ['configuration'])
         self.assertTrue(self.protection['enforce_admins']['enabled'])
         self.assertFalse(self.protection['allow_force_pushes']['enabled'])
         self.assertFalse(self.protection['allow_deletions']['enabled'])
         self.assertEqual(self.protection['required_pull_request_reviews']['required_approving_review_count'], 0)
+        self.assertEqual(self.rulesets, [])
 
     def test_existing_repository_visibility_and_protection_are_preserved(self):
         self.metadata = dict(self.metadata_template)
         self.metadata['has_discussions'] = True
+        self.metadata['has_wiki'] = True
+        self.metadata['delete_branch_on_merge'] = False
         self.protection = {'custom_rule': 'do not overwrite'}
         metadata = self.prepare()
         setup.configure(self.target, 'owner/app', 'public', metadata)
         self.assertTrue(self.metadata['private'])
+        self.assertTrue(self.metadata['has_wiki'])
+        self.assertTrue(self.metadata['delete_branch_on_merge'])
         self.assertEqual(self.protection, {'custom_rule': 'do not overwrite'})
-        self.assertNotIn('delete_branch_on_merge', self.metadata)
+        self.assertEqual(self.repo_patches, [{'delete_branch_on_merge': True}])
+        self.assertEqual(self.rulesets, [])
 
     def test_protection_failure_is_not_success_and_retry_reuses_resources(self):
         metadata = self.prepare()
@@ -432,14 +467,18 @@ class GitHubSetupTests(unittest.TestCase):
         metadata = self.prepare()
         setup.configure(self.target, 'owner/app', 'public', metadata)
         w.write_json(setup.receipt_file(self.target), {'created_repository': True})
-        self.metadata.update(has_discussions=False, delete_branch_on_merge=False)
+        self.metadata.update(has_discussions=False, has_wiki=True, delete_branch_on_merge=False)
         self.protection = None
         self.labels.append({'name': 'bug', 'color': '123456', 'description': '기존 분류'})
+        self.repo_patches.clear()
         metadata = self.prepare()
         setup.configure(self.target, 'owner/app', 'public', metadata)
         self.assertFalse(self.metadata['has_discussions'])
-        self.assertFalse(self.metadata['delete_branch_on_merge'])
+        self.assertTrue(self.metadata['has_wiki'])
+        self.assertTrue(self.metadata['delete_branch_on_merge'])
+        self.assertEqual(self.repo_patches, [{'delete_branch_on_merge': True}])
         self.assertIsNone(self.protection)
+        self.assertEqual([row['name'] for row in self.rulesets], ['protect-default-branch'])
         self.assertTrue(any(row['name'] == 'bug' for row in self.labels))
 
     def test_recreated_remote_does_not_reuse_previous_settings_completion(self):
@@ -480,6 +519,105 @@ class GitHubSetupTests(unittest.TestCase):
         self.assertEqual(by_lower['prio:high']['name'], 'PRIO:HIGH')
         self.assertEqual(by_lower['prio:high']['color'], '654321')
         self.assertFalse(any('--force' in call for call in self.calls))
+
+    def test_new_repo_disables_empty_wiki_but_repeat_and_existing_preserve_wiki(self):
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'private', metadata)
+        self.assertFalse(self.metadata['has_wiki'])
+        self.assertTrue(self.metadata['delete_branch_on_merge'])
+        self.assertTrue(self.metadata['has_discussions'])
+
+        # 사용자가 이후 Wiki를 다시 켠 경우 재실행해도 보존된다.
+        self.metadata['has_wiki'] = True
+        self.repo_patches.clear()
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'private', metadata)
+        self.assertTrue(self.metadata['has_wiki'])
+        self.assertEqual(self.repo_patches, [])
+
+    def test_existing_public_repo_applies_safety_ruleset_only_when_unprotected(self):
+        self.metadata = dict(self.metadata_template, private=False, has_wiki=True, delete_branch_on_merge=True)
+        # tag ruleset만 있을 때는 기본 브랜치 안전 Ruleset을 적용한다.
+        self.rulesets = [{'id': 99, 'name': 'protect-tags', 'target': 'tag', 'enforcement': 'active'}]
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'public', metadata)
+        self.assertTrue(self.metadata['has_wiki'])
+        self.assertEqual(self.repo_patches, [])
+        created = [row for row in self.rulesets if row['name'] == 'protect-default-branch']
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]['conditions']['ref_name']['include'], ['refs/heads/main'])
+        self.assertEqual(created[0]['rules'], [{'type': 'deletion'}, {'type': 'non_fast_forward'}])
+
+    def test_existing_public_repo_with_existing_ruleset_is_not_overwritten(self):
+        self.metadata = dict(self.metadata_template, private=False, has_wiki=True, delete_branch_on_merge=True)
+        self.rulesets = [{'id': 10, 'name': 'main-pr-and-ci', 'target': 'branch', 'enforcement': 'active'}]
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'public', metadata)
+        self.assertEqual([row['name'] for row in self.rulesets], ['main-pr-and-ci'])
+
+    def test_configure_rulesets_skips_private_and_http_403_without_aborting(self):
+        self.metadata = dict(self.metadata_template, private=True)
+        private_res = setup.configure_rulesets('owner/app', metadata=self.metadata)
+        self.assertEqual(private_res['status'], 'skipped')
+        self.assertEqual(private_res['reason'], 'private_repository')
+
+        self.metadata = dict(self.metadata_template, private=False)
+        self.fail_rulesets = 'gh: Upgrade to GitHub Pro or make this repository public (HTTP 403)'
+        forbidden_res = setup.configure_rulesets('owner/app', metadata=self.metadata)
+        self.assertEqual(forbidden_res['status'], 'skipped')
+        self.assertEqual(forbidden_res['reason'], 'forbidden')
+
+        self.fail_rulesets = None
+        self.fail_protection = True
+        self.fail_protection_code = 'HTTP 403 Forbidden'
+        prot_403 = setup.configure_rulesets('owner/app', metadata=self.metadata)
+        self.assertEqual(prot_403['status'], 'skipped')
+        self.assertEqual(prot_403['reason'], 'forbidden')
+
+        self.fail_protection_code = 'HTTP 503'
+        with self.assertRaisesRegex(ValueError, '503'):
+            setup.configure_rulesets('owner/app', metadata=self.metadata)
+
+    def test_master_project_linking_succeeds_and_warns_safely_on_missing_remote(self):
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'private', metadata,
+                        master_project='https://github.com/users/krdn/projects/26')
+        self.assertIn(('krdn', '26', 'owner/app'), self.project_links)
+
+        self.fail_master_link = True
+        self.project_links.clear()
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'private', metadata, master_project='krdn/26')
+        self.assertNotIn(('krdn', '26', 'owner/app'), self.project_links)
+        self.assertIn(('owner', '1', 'owner/app'), self.project_links)
+
+    def test_start_cli_master_project_flag_env_and_invalid_spec_guard(self):
+        standard = self.root / 'standard'
+        shutil.copytree(w.ROOT / 'templates', standard / 'templates')
+        lock = w.read_json(w.ROOT / 'upstreams.lock.json')
+        for row in lock['sources'].values():
+            row['readme_sha256'] = w.digest(b'test upstream')
+        self.upstreams = lock['sources']
+        w.write_json(standard / 'upstreams.lock.json', lock)
+        (standard / 'review.md').write_text('test fixture review')
+        w.write_json(standard / 'upstream-review.json', {
+            'lock_sha256': w.lock_hash(lock), 'notes': 'review.md',
+            'notes_sha256': w.digest(b'test fixture review'), 'reviewer': 'test fixture',
+        })
+        with patch.object(w, 'ROOT', standard), patch.object(sys, 'argv', [
+                'gon-workflow', 'start', str(self.target), '--repo', 'owner/app', '--master-project', 'bad']):
+            with self.assertRaisesRegex(ValueError, '마스터 프로젝트'):
+                w.main()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.calls, [])
+
+        with patch.object(w, 'ROOT', standard), \
+                patch.dict(os.environ, {'GON_WORKFLOW_MASTER_PROJECT': 'krdn/26'}), \
+                patch.object(sys, 'argv', ['gon-workflow', 'start', str(self.target), '--repo', 'owner/app']):
+            self.assertEqual(w.main(), 0)
+        self.assertIn(('krdn', '26', 'owner/app'), self.project_links)
+        self.assertFalse(self.metadata['has_wiki'])
+        self.assertTrue(self.metadata['delete_branch_on_merge'])
 
 
 if __name__ == '__main__':

@@ -2,12 +2,14 @@
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
 from workflow import ROOT, api, digest, read_json, run, safe_path, write_json
 
 MARKER = '<!-- gon-github-workflow:next-task -->'
+SAFETY_RULESET_NAME = 'protect-default-branch'
 
 
 def git(target, *args):
@@ -33,8 +35,7 @@ def collection(endpoint):
 
 def sync_ai_labels(repo, *, existing=None, policy=None, dry_run=False):
     """저장소의 기존 라벨 전체를 조회해 누락된 AI 표준 라벨 8개만 비파괴로 생성한다."""
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
-        raise ValueError('저장소는 OWNER/REPO 형식이어야 합니다.')
+    _validate_repo(repo)
     policy = policy if policy is not None else read_json(ROOT / 'labels.json')
     if existing is None:
         try:
@@ -98,12 +99,196 @@ def configure_labels(repo, remove_defaults=False):
                 run('gh', 'api', '--method', 'DELETE', f'repos/{repo}/labels/{name}')
 
 
+def _validate_repo(repo):
+    if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        raise ValueError('저장소는 OWNER/REPO 형식이어야 합니다.')
+    return repo
+
+
+def _is_forbidden_error(error):
+    text = str(error)
+    return 'HTTP 403' in text or '403 Forbidden' in text
+
+
+def configure_repo_defaults(repo, *, metadata=None, is_new=False):
+    """저장소 기본 설정을 적용한다.
+
+    모든 대상 저장소에 delete_branch_on_merge=true를 비파괴로 보장한다.
+    빈 Wiki 비활성화(has_wiki=false)와 토론 활성화(has_discussions=true)는
+    start에서 신규 생성한 저장소(is_new=True)에만 적용하고 기존 저장소는 건드리지 않는다.
+    """
+    _validate_repo(repo)
+    if metadata is None:
+        metadata = api(f'repos/{repo}')
+    payload = {}
+    if not metadata.get('delete_branch_on_merge'):
+        payload['delete_branch_on_merge'] = True
+    if is_new:
+        if not metadata.get('has_discussions'):
+            payload['has_discussions'] = True
+        if metadata.get('has_wiki', True) is not False:
+            payload['has_wiki'] = False
+    if payload:
+        mutation('PATCH', f'repos/{repo}', payload)
+        metadata = api(f'repos/{repo}')
+        if 'delete_branch_on_merge' in payload and not metadata.get('delete_branch_on_merge'):
+            raise ValueError('병합 후 브랜치 삭제 설정의 적용 결과가 다릅니다.')
+        if 'has_discussions' in payload and not metadata.get('has_discussions'):
+            raise ValueError('토론 설정의 적용 결과가 다릅니다.')
+        if 'has_wiki' in payload and metadata.get('has_wiki') is not False:
+            raise ValueError('신규 저장소의 빈 Wiki 비활성화 적용 결과가 다릅니다.')
+    return {
+        'repo': repo,
+        'status': 'updated' if payload else 'unchanged',
+        'updated': sorted(payload),
+        'delete_branch_on_merge': bool(metadata.get('delete_branch_on_merge')),
+        'has_wiki': metadata.get('has_wiki'),
+        'metadata': metadata,
+    }
+
+
+def _list_branch_rulesets(repo):
+    rows = collection(f'repos/{repo}/rulesets')
+    return [
+        row for row in rows
+        if row.get('target', 'branch') == 'branch' or row.get('name') == SAFETY_RULESET_NAME
+    ]
+
+
+def configure_rulesets(repo, *, metadata=None):
+    """공개 저장소에 기본 브랜치 보호/Ruleset이 전혀 없을 때만 삭제·강제푸시 차단 안전 Ruleset을 적용한다.
+
+    기존 보호 규칙이나 Ruleset(예: main-pr-and-ci)이 있으면 덮어쓰지 않고 건너뛴다.
+    비공개 저장소 및 GitHub Free 등의 HTTP 403 응답은 오류로 중단하지 않고 건너뛴다.
+    """
+    _validate_repo(repo)
+    if metadata is None:
+        metadata = api(f'repos/{repo}')
+    if metadata.get('private'):
+        return {'repo': repo, 'status': 'skipped', 'reason': 'private_repository'}
+    default_branch = metadata['default_branch']
+    protection_endpoint = f'repos/{repo}/branches/{quote(default_branch, safe="")}/protection'
+    try:
+        protection = api(protection_endpoint, missing_ok=True)
+    except ValueError as error:
+        if _is_forbidden_error(error):
+            print(f'경고: 기본 브랜치 보호 조회 권한/플랜 제한으로 안전 Ruleset 건너뜀 ({repo}): {error}',
+                  file=sys.stderr)
+            return {'repo': repo, 'status': 'skipped', 'reason': 'forbidden', 'warning': str(error)}
+        raise
+    if protection is not None:
+        return {'repo': repo, 'status': 'skipped', 'reason': 'existing_protection'}
+    try:
+        existing = _list_branch_rulesets(repo)
+    except ValueError as error:
+        if _is_forbidden_error(error):
+            print(f'경고: Ruleset 조회 권한/플랜 제한으로 안전 Ruleset 건너뜀 ({repo}): {error}',
+                  file=sys.stderr)
+            return {'repo': repo, 'status': 'skipped', 'reason': 'forbidden', 'warning': str(error)}
+        raise
+    if existing:
+        return {
+            'repo': repo,
+            'status': 'skipped',
+            'reason': 'existing_ruleset',
+            'existing': [row.get('name') for row in existing if row.get('name')],
+        }
+    payload = {
+        'name': SAFETY_RULESET_NAME,
+        'target': 'branch',
+        'enforcement': 'active',
+        'conditions': {
+            'ref_name': {
+                'include': [f'refs/heads/{default_branch}'],
+                'exclude': [],
+            },
+        },
+        'rules': [
+            {'type': 'deletion'},
+            {'type': 'non_fast_forward'},
+        ],
+    }
+    try:
+        created = mutation('POST', f'repos/{repo}/rulesets', payload)
+    except ValueError as error:
+        if _is_forbidden_error(error):
+            print(f'경고: Ruleset 생성 권한/플랜 제한으로 안전 Ruleset 건너뜀 ({repo}): {error}',
+                  file=sys.stderr)
+            return {'repo': repo, 'status': 'skipped', 'reason': 'forbidden', 'warning': str(error)}
+        raise
+    if not isinstance(created, dict) or created.get('name') != SAFETY_RULESET_NAME:
+        raise ValueError('기본 브랜치 안전 Ruleset 적용 결과를 확인할 수 없습니다.')
+    return {
+        'repo': repo,
+        'status': 'created',
+        'ruleset': created['name'],
+        'branch': default_branch,
+    }
+
+
+def parse_master_project(spec, default_owner=None):
+    """마스터 프로젝트 지정(번호, OWNER/번호, 또는 GitHub Project URL)을 (owner, number)로 파싱한다."""
+    if spec is None:
+        return None
+    if not isinstance(spec, str):
+        raise ValueError('마스터 프로젝트는 문자열이어야 합니다.')
+    text = spec.strip()
+    if not text:
+        return None
+    if re.fullmatch(r'[1-9][0-9]*', text):
+        return (default_owner, int(text))
+    match = re.fullmatch(r'([A-Za-z0-9_.-]+)/([1-9][0-9]*)', text)
+    if match:
+        return (match.group(1), int(match.group(2)))
+    match = re.fullmatch(
+        r'https://github\.com/(?:users|orgs)/([A-Za-z0-9_.-]+)/projects/([1-9][0-9]*)/?', text
+    )
+    if match:
+        return (match.group(1), int(match.group(2)))
+    raise ValueError('마스터 프로젝트는 번호(예: 26), OWNER/번호(예: krdn/26), '
+                     '또는 GitHub Project URL 형식이어야 합니다.')
+
+
+def link_master_project(repo, spec):
+    """대상 저장소를 통합 마스터 Project에 연결한다. 원격 프로젝트 미존재·권한 실패 시 경고만 남기고 건너뛴다."""
+    _validate_repo(repo)
+    parsed = parse_master_project(spec, default_owner=repo.split('/')[0])
+    if parsed is None:
+        return None
+    owner, number = parsed
+    try:
+        run('gh', 'project', 'link', str(number), '--owner', owner, '--repo', repo)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f'경고: 마스터 프로젝트 연결 건너뜀 ({owner}#{number} -> {repo}): {error}', file=sys.stderr)
+        return {
+            'repo': repo,
+            'owner': owner,
+            'project_number': number,
+            'status': 'warning',
+            'error': str(error),
+        }
+    return {
+        'repo': repo,
+        'owner': owner,
+        'project_number': number,
+        'status': 'linked',
+    }
+
+
 def protect_public_default(target, repo, metadata, receipt):
     if (receipt.get('defaults_version') != 1 or metadata['private'] or
             receipt.get('public_protection_configured')):
         return
     endpoint = f'repos/{repo}/branches/{quote(metadata["default_branch"], safe="")}/protection'
-    if api(endpoint, missing_ok=True) is None:
+    existing_protection = api(endpoint, missing_ok=True)
+    existing_rulesets = []
+    if existing_protection is None:
+        try:
+            existing_rulesets = _list_branch_rulesets(repo)
+        except ValueError as error:
+            if not _is_forbidden_error(error):
+                raise
+    if existing_protection is None and not existing_rulesets:
         receipt['public_protection_requested'] = True
         write_json(receipt_file(target), receipt)
         mutation('PUT', endpoint, {
@@ -220,7 +405,7 @@ def preflight(target, repo):
     return metadata
 
 
-def configure(target, repo, visibility, metadata):
+def configure(target, repo, visibility, metadata, master_project=None):
     owner, name = repo.split('/')
     if not (target / '.git').exists():
         git(target, 'init', '-b', 'main')
@@ -243,11 +428,10 @@ def configure(target, repo, visibility, metadata):
                          f'기존 이력을 보존하고 {metadata["default_branch"]} 브랜치에서 재실행하세요.')
     if not metadata.get('has_issues', True):
         raise ValueError('기존 저장소의 Issues가 꺼져 있습니다. 활성화 후 재실행하세요.')
-    if receipt.get('defaults_version') == 1 and not receipt.get('repository_defaults_configured'):
-        mutation('PATCH', f'repos/{repo}', {'has_discussions': True, 'delete_branch_on_merge': True})
-        metadata = api(f'repos/{repo}')
-        if not metadata.get('has_discussions') or not metadata.get('delete_branch_on_merge'):
-            raise ValueError('토론·병합 후 브랜치 삭제 설정의 적용 결과가 다릅니다.')
+    is_new_defaults = receipt.get('defaults_version') == 1 and not receipt.get('repository_defaults_configured')
+    defaults_result = configure_repo_defaults(repo, metadata=metadata, is_new=is_new_defaults)
+    metadata = defaults_result['metadata']
+    if is_new_defaults:
         receipt['repository_defaults_configured'] = True
         write_json(receipt_path, receipt)
 
@@ -285,6 +469,8 @@ def configure(target, repo, visibility, metadata):
                                  '--title', f'ggw-{name}', '--format', 'json'))
     number = str(project['number'])
     run('gh', 'project', 'link', number, '--owner', owner, '--repo', repo)
+    if master_project:
+        link_master_project(repo, master_project)
     items = json.loads(run('gh', 'project', 'item-list', number, '--owner', owner,
                            '--format', 'json', '--limit', '1000'))
     if items['totalCount'] > len(items['items']):
@@ -300,6 +486,7 @@ def configure(target, repo, visibility, metadata):
         write_json(path, setup)
     publish(target, repo, metadata['default_branch'])
     protect_public_default(target, repo, metadata, read_json(receipt_path))
+    configure_rulesets(repo, metadata=metadata)
     verify(target)
     print(f'구성 완료: {metadata["html_url"]}\nProject: {project["url"]}\n첫 이슈: {issue["html_url"]}')
     print(f'다음: {target}에서 AI 조사·계획·구현을 별도로 요청하세요. AI는 실행하지 않았습니다.')

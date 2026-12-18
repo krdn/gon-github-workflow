@@ -450,6 +450,7 @@ class UpdatePrTests(unittest.TestCase):
 class UpgradeAndSyncLabelsTests(unittest.TestCase):
     def setUp(self):
         import base64
+        import os
         import subprocess
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -465,21 +466,52 @@ class UpgradeAndSyncLabelsTests(unittest.TestCase):
             'owner/central': [{'name': 'Status:Ready', 'color': '111111', 'description': 'existing'}],
             'owner/target': [],
         }
+        self.repos = {
+            'owner/central': {
+                'full_name': 'owner/central', 'archived': False, 'default_branch': 'main',
+                'private': False, 'has_wiki': True, 'delete_branch_on_merge': False,
+            },
+            'owner/target': {
+                'full_name': 'owner/target', 'archived': False, 'default_branch': 'main',
+                'private': False, 'has_wiki': True, 'delete_branch_on_merge': False,
+            },
+        }
+        self.rulesets_by_repo = {
+            'owner/central': [{'id': 1, 'name': 'main-pr-and-ci', 'target': 'branch', 'enforcement': 'active'}],
+            'owner/target': [],
+        }
+        self.protection_by_repo = {}
         self.fail_labels = False
+        self.fail_rulesets_code = None
+        self.fail_master_link = False
         self.label_writes = []
+        self.repo_patches = []
+        self.project_links = []
         self.real_run = subprocess.run
+
+        env_clean = patch.dict(os.environ, {'GON_WORKFLOW_MASTER_PROJECT': ''})
+        env_clean.start()
+        self.addCleanup(env_clean.stop)
 
         def process(args, **kwargs):
             args = list(args)
             if args[0] != 'gh':
                 return self.real_run(args, **kwargs)
+            if args[1:3] == ['project', 'link']:
+                number = args[3]
+                owner_arg = args[args.index('--owner') + 1]
+                repo_arg = args[args.index('--repo') + 1]
+                if self.fail_master_link:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='project not found')
+                self.project_links.append((owner_arg, number, repo_arg))
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
             method = args[args.index('--method') + 1]
             endpoint = args[args.index('--method') + 2]
             parsed = urlparse(endpoint)
             path = parsed.path
             query = parse_qs(parsed.query)
+            repo = '/'.join(path.split('/')[1:3])
             if path.endswith('/labels'):
-                repo = '/'.join(path.split('/')[1:3])
                 if self.fail_labels:
                     return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 403 Forbidden')
                 store = self.labels_by_repo.setdefault(repo, [])
@@ -495,7 +527,23 @@ class UpgradeAndSyncLabelsTests(unittest.TestCase):
                 else:
                     raise AssertionError(args)
                 return SimpleNamespace(returncode=0, stdout=json.dumps(result), stderr='')
-            repo = '/'.join(path.split('/')[1:3])
+            if path.endswith('/protection'):
+                prot = self.protection_by_repo.get(repo)
+                if prot is None:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 404')
+                return SimpleNamespace(returncode=0, stdout=json.dumps(prot), stderr='')
+            if path.endswith('/rulesets'):
+                if self.fail_rulesets_code:
+                    return SimpleNamespace(returncode=1, stdout='', stderr=self.fail_rulesets_code)
+                store = self.rulesets_by_repo.setdefault(repo, [])
+                if method == 'GET':
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(store), stderr='')
+                if method == 'POST':
+                    payload = json.loads(kwargs.get('input') or '{}')
+                    created = dict(payload, id=len(store) + 1)
+                    store.append(created)
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(created), stderr='')
+                raise AssertionError(args)
             if '/releases/latest' in path:
                 result = {'tag_name': 'v1'}
             elif '/commits/' in path:
@@ -503,6 +551,16 @@ class UpgradeAndSyncLabelsTests(unittest.TestCase):
             elif '/readme' in path:
                 result = {'content': base64.b64encode(b'official docs').decode(),
                           'html_url': f'https://github.com/{repo}/blob/main/README.md'}
+            elif path == f'repos/{repo}':
+                meta = self.repos.setdefault(repo, {
+                    'full_name': repo, 'archived': False, 'default_branch': 'main',
+                    'private': False, 'has_wiki': True, 'delete_branch_on_merge': False,
+                })
+                if method == 'PATCH':
+                    payload = json.loads(kwargs.get('input') or '{}')
+                    self.repo_patches.append((repo, dict(payload)))
+                    meta.update(payload)
+                result = meta
             else:
                 result = {'full_name': repo, 'archived': False, 'default_branch': 'main'}
             return SimpleNamespace(returncode=0, stdout=json.dumps(result), stderr='')
@@ -532,6 +590,64 @@ class UpgradeAndSyncLabelsTests(unittest.TestCase):
         self.assertEqual(payload['labels']['skipped'], ['status:ready'])
         self.assertEqual(len(payload['labels']['created']), 7)
         self.assertEqual(self.labels_by_repo['owner/central'][0]['color'], '111111')
+        self.assertEqual(payload['repo_defaults']['updated'], ['delete_branch_on_merge'])
+        self.assertTrue(self.repos['owner/central']['delete_branch_on_merge'])
+        self.assertTrue(self.repos['owner/central']['has_wiki'])
+        self.assertEqual(self.repo_patches, [('owner/central', {'delete_branch_on_merge': True})])
+        self.assertEqual(payload['ruleset']['status'], 'skipped')
+        self.assertEqual(payload['ruleset']['reason'], 'existing_ruleset')
+        self.assertNotIn('master_project', payload)
+
+    def test_upgrade_cli_applies_safety_ruleset_and_master_project_option_or_env(self):
+        import os
+        from unittest.mock import patch
+        code, stdout, stderr = self.run_cli('upgrade', '--repo', 'owner/target', '--master-project', 'krdn/26')
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, '')
+        payload = json.loads(stdout)
+        self.assertTrue(self.repos['owner/target']['delete_branch_on_merge'])
+        self.assertTrue(self.repos['owner/target']['has_wiki'])
+        self.assertEqual(payload['ruleset']['status'], 'created')
+        self.assertEqual(payload['ruleset']['ruleset'], 'protect-default-branch')
+        self.assertEqual(payload['master_project']['status'], 'linked')
+        self.assertEqual(self.project_links, [('krdn', '26', 'owner/target')])
+
+        # 환경변수 fallback + 원격 마스터 프로젝트 미존재 시 경고만 남기고 실패하지 않는다.
+        self.fail_master_link = True
+        with patch.dict(os.environ, {'GON_WORKFLOW_MASTER_PROJECT': '26'}):
+            code, stdout, stderr = self.run_cli('upgrade', '--repo', 'owner/target')
+        self.assertEqual(code, 0)
+        self.assertIn('경고:', stderr)
+        second = json.loads(stdout)
+        self.assertEqual(second['repo_defaults']['status'], 'unchanged')
+        self.assertEqual(second['ruleset']['status'], 'skipped')
+        self.assertEqual(second['master_project']['status'], 'warning')
+
+    def test_upgrade_cli_handles_private_repo_and_403_ruleset_safely(self):
+        self.repos['owner/target']['private'] = True
+        code, stdout, stderr = self.run_cli('upgrade', '--repo', 'owner/target')
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, '')
+        payload = json.loads(stdout)
+        self.assertTrue(self.repos['owner/target']['delete_branch_on_merge'])
+        self.assertEqual(payload['ruleset']['status'], 'skipped')
+        self.assertEqual(payload['ruleset']['reason'], 'private_repository')
+
+        self.repos['owner/target']['private'] = False
+        self.fail_rulesets_code = 'HTTP 403 Forbidden'
+        code, stdout, stderr = self.run_cli('upgrade', '--repo', 'owner/target')
+        self.assertEqual(code, 0)
+        self.assertIn('경고:', stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload['ruleset']['status'], 'skipped')
+        self.assertEqual(payload['ruleset']['reason'], 'forbidden')
+
+    def test_upgrade_cli_rejects_invalid_master_project_before_mutating_lock(self):
+        self.new_sha = 'b' * 40
+        before = (self.root / 'upstreams.lock.json').read_text()
+        with self.assertRaisesRegex(ValueError, '마스터 프로젝트'):
+            self.run_cli('upgrade', '--master-project', 'not-valid')
+        self.assertEqual((self.root / 'upstreams.lock.json').read_text(), before)
 
     def test_upgrade_cli_warns_without_failing_when_implicit_label_sync_fails(self):
         self.fail_labels = True

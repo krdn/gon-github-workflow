@@ -53,9 +53,11 @@ gon-workflow ready /home/gon/dev/my-app
 
 `ready`는 원격 커밋과 GitHub 연결을 재조회한다. 조사 결과가 비어 있어도 구성 확인은 통과한다.
 구성 URL은 `.github/project-setup.json`에 저장한다. 같은 명령 재실행은 기존 자원을 재사용한다.
-구성 Actions는 관리 파일을 검사한다. 앱 테스트·배포는 제품의 기술 스택이 정해진 후 추가한다.
-새 공개 저장소는 main 변경에 PR·구성 CI·리뷰 대화 해결을 요구하고 강제 푸시·main 삭제를 차단한다.
-개인 작업이 막히지 않도록 필수 승인 인원은 0명이다. 토론과 병합 후 작업 브랜치 자동 삭제도 켠다.
+구성 Actions는 관리 파일을 검사하고 통과·실패 요약(실패 항목·핵심 오류 tail·재현 명령)을 `$GITHUB_STEP_SUMMARY`에 기록한다. 앱 테스트·배포도 동일한 요약 패턴으로 추가하며, 실패 조사 시 원시 로그 전체보다 Job Summary를 먼저 확인한다.
+`start`·`upgrade`는 모든 대상 저장소에 `delete_branch_on_merge: true`를 비파괴로 보장한다. `start`로 새로 만든 저장소에는 토론 활성화(`has_discussions: true`)와 빈 Wiki 비활성화(`has_wiki: false`)를 함께 적용하며, 기존 저장소의 Wiki는 임의로 끄지 않는다.
+새 공개 저장소는 main 변경에 PR·구성 CI·리뷰 대화 해결을 요구하고 강제 푸시·main 삭제를 차단한다(필수 승인 인원 0명). 기존 공개 저장소에 보호 규칙·Ruleset이 전혀 없을 때는 `protect-default-branch`(`deletion`·`non_fast_forward`) 안전 Ruleset을 적용하며, 기존 `main-pr-and-ci` 등 보호/Ruleset은 덮어쓰지 않고 비공개 저장소·GitHub Free 403은 경고 후 건너뛴다.
+`--master-project`(예: `26`, `krdn/26`, 또는 Project URL) 또는 `GON_WORKFLOW_MASTER_PROJECT` 환경변수를 지정하면 전 저장소 통합 큐인 `Gon AI Work Queue`(#26, `PVT_kwHOAFQaJs4BwRMP`) 등에 `gh project link`로 연결한다(미지정·원격 프로젝트 부재 시 실패하지 않고 경고 후 건너뜀).
+이슈 양식은 구조화된 YAML Issue Forms(`ai-task.yml`·`bug-report.yml`, 기존 `task.yml` 호환 유지)를 제공하며, 작업 분해·차단 추적은 GitHub 네이티브 `sub_issues`·`blocked_by` API와 `followup`·`status:blocked` 라벨을 함께 사용한다.
 
 라벨은 [labels.json](labels.json)의 분류·보조 라벨 8개(`type:feature`·`type:bug`·`type:docs`·`type:research`·`type:maintenance`·`priority:high`·`needs:input`·`workflow:ai`)와
 AI 작업 기억·재개용 표준 라벨 8개(`status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`·`prio:high`·`prio:low`·`followup`·`needs-decision`)로 구성한다.
@@ -89,7 +91,7 @@ python3 scripts/workflow.py validate --reviewed
 
 매일 06:17 KST에 Actions가 같은 후보를 draft PR로 준비한다. 자동 merge는 하지 않는다.
 원본 SHA·문서 해시 변경은 **검토 대상 감지**다. 실제 호환성 판단은 영향 검토와 관련 검사로 남긴다.
-`upgrade`는 원본 갱신과 함께 대상 저장소(기본 중앙 저장소, `--repo OWNER/REPO` 지정 가능)의 누락된 AI 표준 라벨 8개를 비파괴 동기화한다. 기본 중앙 저장소 동기화가 오프라인·권한 부족으로 실패하면 경고를 출력하고 원본 갱신 흐름을 유지하며, `--repo`를 명시한 경우 오류로 종료한다.
+`upgrade`는 원본 갱신과 함께 대상 저장소(기본 중앙 저장소, `--repo OWNER/REPO` 지정 가능)의 누락된 AI 표준 라벨 8개, `delete_branch_on_merge: true`(기존 Wiki는 보존), 공개 저장소 기본 브랜치 안전 Ruleset(`protect-default-branch`, 기존 보호/Ruleset 보존 및 비공개·403 스킵), 선택적 `--master-project`/`GON_WORKFLOW_MASTER_PROJECT` 연결을 함께 동기화한다. 기본 중앙 저장소 동기화가 오프라인·권한 부족으로 실패하면 경고를 출력하고 원본 갱신 흐름을 유지하며, `--repo`를 명시한 경우 오류로 종료한다(Ruleset 403·마스터 프로젝트 미존재는 경고 후 스킵).
 검토·merge 후 중앙 checkout을 main으로 돌린다. 전역 지침 갱신은 `python3 scripts/install.py`로 다시 적용한다. 다음 `start`가 새 표준을 적용한다.
 기존 프로젝트의 상태 요약·조사 기록은 보존하며, 수정된 관리 파일은 자동 덮어쓰지 않는다.
 
