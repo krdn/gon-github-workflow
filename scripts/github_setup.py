@@ -31,6 +31,47 @@ def collection(endpoint):
         page += 1
 
 
+def sync_ai_labels(repo, *, existing=None, policy=None, dry_run=False):
+    """저장소의 기존 라벨 전체를 조회해 누락된 AI 표준 라벨 8개만 비파괴로 생성한다."""
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        raise ValueError('저장소는 OWNER/REPO 형식이어야 합니다.')
+    policy = policy if policy is not None else read_json(ROOT / 'labels.json')
+    if existing is None:
+        try:
+            rows = collection(f'repos/{repo}/labels')
+        except ValueError as error:
+            raise ValueError(f'기존 라벨 목록 조회 실패 ({repo}): {error}') from error
+        current = {label['name'].lower(): label for label in rows}
+    else:
+        current = {key.lower(): value for key, value in existing.items()}
+    created = []
+    would_create = []
+    skipped = []
+    for label in policy['ai_standard_labels']:
+        key = label['name'].lower()
+        if key in current:
+            skipped.append(label['name'])
+            continue
+        payload = {
+            'name': label['name'],
+            'color': label['color'],
+            'description': label['description'],
+        }
+        if dry_run:
+            would_create.append(label['name'])
+            continue
+        try:
+            mutation('POST', f'repos/{repo}/labels', payload)
+        except ValueError as error:
+            raise ValueError(f'AI 표준 라벨 생성 실패 ({repo}, {label["name"]}): {error}') from error
+        current[key] = payload
+        created.append(label['name'])
+    result = {'repo': repo, 'created': created, 'skipped': skipped, 'dry_run': dry_run}
+    if dry_run:
+        result['would_create'] = would_create
+    return result
+
+
 def configure_labels(repo, remove_defaults=False):
     policy = read_json(ROOT / 'labels.json')
     current = {label['name'].lower(): label for label in collection(f'repos/{repo}/labels')}
@@ -39,13 +80,17 @@ def configure_labels(repo, remove_defaults=False):
         old = current.get(key)
         if old is None:
             mutation('POST', f'repos/{repo}/labels', label)
+            current[key] = label
         elif any(old.get(field) != value for field, value in label.items()):
             mutation('PATCH', f'repos/{repo}/labels/{quote(old["name"], safe="")}', {
                 'new_name': label['name'], 'color': label['color'], 'description': label['description'],
             })
+            current[key] = label
+    sync_ai_labels(repo, existing=current, policy=policy)
+    protected = set(desired) | {label['name'].lower() for label in policy['ai_standard_labels']}
     if remove_defaults:
         for key in policy['remove_unused_defaults']:
-            if key not in current or key in desired:
+            if key not in current or key in protected:
                 continue
             name = quote(current[key]['name'], safe='')
             used = api(f'repos/{repo}/issues?state=all&labels={name}&per_page=1')

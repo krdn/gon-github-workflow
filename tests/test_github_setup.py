@@ -351,6 +351,8 @@ class GitHubSetupTests(unittest.TestCase):
         w.ready(self.target)
         self.assertEqual(setup.git(self.target, 'rev-parse', 'HEAD'), head)
         self.assertEqual(len(self.issues), 1)
+        expected_ai = {row['name'] for row in w.read_json(w.ROOT / 'labels.json')['ai_standard_labels']}
+        self.assertTrue(expected_ai.issubset({row['name'] for row in self.labels}))
 
     def test_globally_ignored_codex_config_does_not_block_publish_or_repeat(self):
         ignore = self.root / 'global-ignore'
@@ -456,6 +458,28 @@ class GitHubSetupTests(unittest.TestCase):
         self.assertTrue(self.metadata['has_discussions'])
         self.assertIsNotNone(self.protection)
         self.assertFalse(any(row['name'] == 'bug' for row in self.labels))
+
+    def test_start_creates_ai_standard_labels_and_preserves_existing_ones(self):
+        expected = {row['name']: row for row in w.read_json(w.ROOT / 'labels.json')['ai_standard_labels']}
+        self.labels[:] = [
+            {'name': 'Status:Blocked', 'color': '123456', 'description': '기존 차단'},
+            {'name': 'PRIO:HIGH', 'color': '654321', 'description': '기존 높음'},
+        ]
+        self.metadata = dict(self.metadata_template)
+        metadata = self.prepare()
+        setup.configure(self.target, 'owner/app', 'public', metadata)
+        by_lower = {row['name'].lower(): row for row in self.labels}
+        for name, spec in expected.items():
+            self.assertIn(name.lower(), by_lower)
+            if name in ('status:blocked', 'prio:high'):
+                continue
+            self.assertEqual(by_lower[name.lower()]['color'], spec['color'])
+            self.assertEqual(by_lower[name.lower()]['description'], spec['description'])
+        self.assertEqual(by_lower['status:blocked']['name'], 'Status:Blocked')
+        self.assertEqual(by_lower['status:blocked']['color'], '123456')
+        self.assertEqual(by_lower['prio:high']['name'], 'PRIO:HIGH')
+        self.assertEqual(by_lower['prio:high']['color'], '654321')
+        self.assertFalse(any('--force' in call for call in self.calls))
 
 
 if __name__ == '__main__':

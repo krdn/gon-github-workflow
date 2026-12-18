@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 SOURCES = {
     'ccpm': 'automazeio/ccpm',
     'spec-kit': 'github/spec-kit',
@@ -445,11 +446,91 @@ def handoff(target, issue, task=None, dry_run=False):
     print(f'기록 전달·원격 확인 완료: {url}\n새 세션 생성·실행: 미실행')
 
 
+def validate_repo(repo):
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+        raise ValueError('저장소는 OWNER/REPO 형식이어야 합니다.')
+    return repo
+
+
+def resolve_repo(target):
+    from github_setup import git, origin_repo
+    if not target.is_dir():
+        raise ValueError(f'대상 디렉터리가 없습니다: {target}')
+    target = target.resolve()
+    for rel in ('.github/workflow-state.json', '.github/project-setup.json'):
+        path = safe_path(target, rel)
+        if path.is_file():
+            value = read_json(path).get('repo')
+            if isinstance(value, str) and REPO_RE.fullmatch(value):
+                return value
+    try:
+        url = git(target, 'config', '--get', 'remote.origin.url')
+    except ValueError:
+        url = ''
+    if url:
+        value = origin_repo(url)
+        if value:
+            return value
+    raise ValueError('대상 GitHub 저장소를 확인할 수 없습니다. --repo OWNER/REPO를 지정하세요.')
+
+
+def upgrade(root, repo=None):
+    from github_setup import sync_ai_labels
+    explicit = repo is not None
+    if explicit:
+        validate_repo(repo)
+    latest, changed = refresh(root, apply=True)
+    target_repo = repo
+    if target_repo is None:
+        state_path = safe_path(root, '.github/workflow-state.json')
+        if state_path.is_file():
+            value = read_json(state_path).get('repo')
+            if isinstance(value, str) and REPO_RE.fullmatch(value):
+                target_repo = value
+    label_sync = None
+    if target_repo:
+        try:
+            result = sync_ai_labels(target_repo)
+            label_sync = {
+                'repo': result['repo'],
+                'status': 'ok',
+                'created': result['created'],
+                'skipped': result['skipped'],
+            }
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if explicit:
+                raise
+            print(f'경고: AI 표준 라벨 동기화 건너뜀 ({target_repo}): {error}', file=sys.stderr)
+            label_sync = {'repo': target_repo, 'status': 'warning', 'error': str(error)}
+    return latest, changed, label_sync
+
+
+def sync_labels(target=None, repo=None, dry_run=False):
+    from github_setup import sync_ai_labels
+    if repo is not None:
+        validate_repo(repo)
+        if target is not None:
+            resolved = resolve_repo(target)
+            if resolved.lower() != repo.lower():
+                raise ValueError(f'경로의 저장소({resolved})와 --repo({repo})가 다릅니다.')
+        target_repo = repo
+    else:
+        target_repo = resolve_repo(target or Path.cwd())
+    result = sync_ai_labels(target_repo, dry_run=dry_run)
+    print(json.dumps(result, ensure_ascii=False))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('check')
-    commands.add_parser('upgrade')
+    p = commands.add_parser('upgrade')
+    p.add_argument('--repo', help='AI 표준 라벨을 함께 동기화할 대상 저장소 (OWNER/REPO, 미지정 시 중앙 저장소)')
+    p = commands.add_parser('sync-labels', help='대상 저장소에 누락된 AI 표준 라벨 8개를 비파괴 동기화')
+    p.add_argument('path', nargs='?', type=Path, help='저장소 경로 (미지정 시 --repo 또는 현재 디렉터리 사용)')
+    p.add_argument('--repo', help='대상 GitHub 저장소 (OWNER/REPO)')
+    p.add_argument('--dry-run', action='store_true', help='누락 라벨만 조회하고 생성하지 않음')
     p = commands.add_parser('validate')
     p.add_argument('--reviewed', action='store_true')
     p = commands.add_parser('record-review')
@@ -476,11 +557,20 @@ def main():
     p.add_argument('--plan', action='append', default=[], help='검증할 설계 Markdown 경로 (반복 가능)')
     p.add_argument('--pr', action='append', default=[], help='확인할 같은 저장소 PR URL (반복 가능)')
     args = parser.parse_args()
-    if args.command in ('check', 'upgrade'):
-        _, changed = refresh(ROOT, args.command == 'upgrade')
+    if args.command == 'check':
+        _, changed = refresh(ROOT, False)
         print(json.dumps({'changed': changed}, ensure_ascii=False))
-        return 2 if changed and args.command == 'check' else 0
-    if args.command == 'record-review':
+        return 2 if changed else 0
+    if args.command == 'upgrade':
+        _, changed, label_sync = upgrade(ROOT, args.repo)
+        payload = {'changed': changed}
+        if label_sync is not None:
+            payload['labels'] = label_sync
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    if args.command == 'sync-labels':
+        sync_labels(args.path, args.repo, args.dry_run)
+    elif args.command == 'record-review':
         record_review(ROOT, args.notes, args.reviewer)
     elif args.command == 'validate':
         validate_lock(read_json(ROOT / 'upstreams.lock.json'))

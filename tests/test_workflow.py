@@ -1,9 +1,13 @@
+import contextlib
 import importlib.util
+import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 SPEC = importlib.util.spec_from_file_location('workflow', Path(__file__).parents[1] / 'scripts/workflow.py')
 w = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(w)
@@ -441,6 +445,152 @@ class UpdatePrTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '내용이 다릅니다'):
             self.bot.propose(self.root)
         self.assertFalse(any(c[:3] == ('gh', 'pr', 'create') for c in self.calls))
+
+
+class UpgradeAndSyncLabelsTests(unittest.TestCase):
+    def setUp(self):
+        import base64
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlparse
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / 'templates/docs').mkdir(parents=True)
+        (self.root / 'templates/docs/WORKFLOW.md').write_text('workflow')
+        w.write_json(self.root / '.github/workflow-state.json', {'schema': 1, 'repo': 'owner/central', 'files': {}})
+        self.new_sha = 'a' * 40
+        self.labels_by_repo = {
+            'owner/central': [{'name': 'Status:Ready', 'color': '111111', 'description': 'existing'}],
+            'owner/target': [],
+        }
+        self.fail_labels = False
+        self.label_writes = []
+        self.real_run = subprocess.run
+
+        def process(args, **kwargs):
+            args = list(args)
+            if args[0] != 'gh':
+                return self.real_run(args, **kwargs)
+            method = args[args.index('--method') + 1]
+            endpoint = args[args.index('--method') + 2]
+            parsed = urlparse(endpoint)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+            if path.endswith('/labels'):
+                repo = '/'.join(path.split('/')[1:3])
+                if self.fail_labels:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 403 Forbidden')
+                store = self.labels_by_repo.setdefault(repo, [])
+                if method == 'GET':
+                    page = int(query.get('page', ['1'])[0])
+                    per_page = int(query.get('per_page', ['100'])[0])
+                    result = store[(page - 1) * per_page:page * per_page]
+                elif method == 'POST':
+                    payload = json.loads(kwargs.get('input') or '{}')
+                    self.label_writes.append((repo, method, payload['name']))
+                    store.append(payload)
+                    result = payload
+                else:
+                    raise AssertionError(args)
+                return SimpleNamespace(returncode=0, stdout=json.dumps(result), stderr='')
+            repo = '/'.join(path.split('/')[1:3])
+            if '/releases/latest' in path:
+                result = {'tag_name': 'v1'}
+            elif '/commits/' in path:
+                result = {'sha': self.new_sha}
+            elif '/readme' in path:
+                result = {'content': base64.b64encode(b'official docs').decode(),
+                          'html_url': f'https://github.com/{repo}/blob/main/README.md'}
+            else:
+                result = {'full_name': repo, 'archived': False, 'default_branch': 'main'}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result), stderr='')
+
+        patcher = patch.object(subprocess, 'run', side_effect=process)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        lock = w.inspect_sources()
+        w.write_json(self.root / 'upstreams.lock.json', lock)
+
+    def run_cli(self, *argv):
+        from unittest.mock import patch
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(w, 'ROOT', self.root), patch.object(sys, 'argv', ['workflow.py', *argv]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = w.main()
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_upgrade_cli_syncs_missing_ai_labels_on_central_repo(self):
+        code, stdout, stderr = self.run_cli('upgrade')
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, '')
+        payload = json.loads(stdout)
+        self.assertEqual(payload['changed'], [])
+        self.assertEqual(payload['labels']['repo'], 'owner/central')
+        self.assertEqual(payload['labels']['status'], 'ok')
+        self.assertEqual(payload['labels']['skipped'], ['status:ready'])
+        self.assertEqual(len(payload['labels']['created']), 7)
+        self.assertEqual(self.labels_by_repo['owner/central'][0]['color'], '111111')
+
+    def test_upgrade_cli_warns_without_failing_when_implicit_label_sync_fails(self):
+        self.fail_labels = True
+        code, stdout, stderr = self.run_cli('upgrade')
+        self.assertEqual(code, 0)
+        self.assertIn('경고:', stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload['labels']['status'], 'warning')
+        self.assertIn('403', payload['labels']['error'])
+
+    def test_upgrade_cli_with_explicit_repo_syncs_and_fails_on_error(self):
+        code, stdout, _ = self.run_cli('upgrade', '--repo', 'owner/target')
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout)
+        self.assertEqual(payload['labels']['repo'], 'owner/target')
+        self.assertEqual(len(payload['labels']['created']), 8)
+        self.fail_labels = True
+        with self.assertRaisesRegex(ValueError, '403'):
+            self.run_cli('upgrade', '--repo', 'owner/target')
+
+    def test_upgrade_cli_rejects_invalid_repo_before_mutating_lock(self):
+        self.new_sha = 'b' * 40
+        before = (self.root / 'upstreams.lock.json').read_text()
+        with self.assertRaisesRegex(ValueError, 'OWNER/REPO'):
+            self.run_cli('upgrade', '--repo', 'bad-repo')
+        self.assertEqual((self.root / 'upstreams.lock.json').read_text(), before)
+
+    def test_sync_labels_cli_supports_repo_path_and_dry_run(self):
+        code, stdout, _ = self.run_cli('sync-labels', '--repo', 'owner/target', '--dry-run')
+        self.assertEqual(code, 0)
+        preview = json.loads(stdout)
+        self.assertTrue(preview['dry_run'])
+        self.assertEqual(preview['created'], [])
+        self.assertEqual(len(preview['would_create']), 8)
+        self.assertEqual(self.label_writes, [])
+
+        project = self.root / 'git-project'
+        self.real_run(['git', 'init', '-b', 'main', str(project)], check=True, capture_output=True)
+        self.real_run(['git', '-C', str(project), 'remote', 'add', 'origin', 'git@github.com:owner/target.git'],
+                      check=True, capture_output=True)
+        code, stdout, _ = self.run_cli('sync-labels', str(project))
+        self.assertEqual(code, 0)
+        synced = json.loads(stdout)
+        self.assertEqual(synced['repo'], 'owner/target')
+        self.assertEqual(len(synced['created']), 8)
+
+        with self.assertRaisesRegex(ValueError, '다릅니다'):
+            self.run_cli('sync-labels', str(project), '--repo', 'owner/other')
+
+        setup_only = self.root / 'setup-project'
+        w.write_json(setup_only / '.github/project-setup.json', {'schema': 1, 'repo': 'owner/central'})
+        code, stdout, _ = self.run_cli('sync-labels', str(setup_only), '--dry-run')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)['repo'], 'owner/central')
+
+        plain_dir = self.root / 'plain-dir'
+        plain_dir.mkdir()
+        with self.assertRaisesRegex(ValueError, 'OWNER/REPO'):
+            self.run_cli('sync-labels', str(plain_dir))
 
 
 if __name__ == '__main__':

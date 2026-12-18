@@ -57,8 +57,10 @@ gon-workflow ready /home/gon/dev/my-app
 새 공개 저장소는 main 변경에 PR·구성 CI·리뷰 대화 해결을 요구하고 강제 푸시·main 삭제를 차단한다.
 개인 작업이 막히지 않도록 필수 승인 인원은 0명이다. 토론과 병합 후 작업 브랜치 자동 삭제도 켠다.
 
-라벨은 [labels.json](labels.json)의 9개로 구성한다. 작업 종류는 feature·bug·docs·research·maintenance,
-추가 표시는 priority:high·status:blocked·needs:input·workflow:ai다(type 접두사는 종류에 붙는다).
+라벨은 [labels.json](labels.json)의 분류·보조 라벨 8개(`type:feature`·`type:bug`·`type:docs`·`type:research`·`type:maintenance`·`priority:high`·`needs:input`·`workflow:ai`)와
+AI 작업 기억·재개용 표준 라벨 8개(`status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`·`prio:high`·`prio:low`·`followup`·`needs-decision`)로 구성한다.
+`start`와 `upgrade`는 저장소의 전체 라벨 목록(페이지네이션 포함)을 대소문자 무시로 조회한 뒤 **누락된 AI 표준 라벨만 비파괴로 추가**하며, `--force` 없이 기존 라벨의 색상·설명을 덮어쓰거나 삭제하지 않는다.
+기존 저장소에 AI 표준 라벨만 따로 보충할 때는 `gon-workflow sync-labels --repo OWNER/REPO`(미리보기는 `--dry-run`)를 사용한다.
 이번 버전으로 새로 만든 저장소의 미사용 기본 라벨을 최초 한 번만 정리하고, 기존 이슈·PR에 사용 중이거나 정리 목록에 없는 라벨은 보존한다.
 [라벨과 보호 설정 운영](docs/operations.md#라벨과-공개-저장소-설정)에서 적용 범위를 확인한다.
 
@@ -87,6 +89,7 @@ python3 scripts/workflow.py validate --reviewed
 
 매일 06:17 KST에 Actions가 같은 후보를 draft PR로 준비한다. 자동 merge는 하지 않는다.
 원본 SHA·문서 해시 변경은 **검토 대상 감지**다. 실제 호환성 판단은 영향 검토와 관련 검사로 남긴다.
+`upgrade`는 원본 갱신과 함께 대상 저장소(기본 중앙 저장소, `--repo OWNER/REPO` 지정 가능)의 누락된 AI 표준 라벨 8개를 비파괴 동기화한다. 기본 중앙 저장소 동기화가 오프라인·권한 부족으로 실패하면 경고를 출력하고 원본 갱신 흐름을 유지하며, `--repo`를 명시한 경우 오류로 종료한다.
 검토·merge 후 중앙 checkout을 main으로 돌린다. 전역 지침 갱신은 `python3 scripts/install.py`로 다시 적용한다. 다음 `start`가 새 표준을 적용한다.
 기존 프로젝트의 상태 요약·조사 기록은 보존하며, 수정된 관리 파일은 자동 덮어쓰지 않는다.
 
