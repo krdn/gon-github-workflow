@@ -32,11 +32,14 @@ PR 단계에서 중단돼도 같은 start 명령이 기존 브랜치·PR을 재�
 공개 저장소에서는 [GitHub Free의 브랜치 보호](https://docs.github.com/en/rest/branches/branch-protection)를 사용할 수 있다.
 
 표준 라벨의 이름·색·한국어 설명과 정리 대상은 중앙 [labels.json](../labels.json)에서 관리한다.
-start는 표준 라벨을 생성·갱신한다. 이번 버전으로 새로 만든 저장소에만 미사용 기본 라벨 정리를 최초 한 번 적용한다.
+분류·보조 라벨 8개(`labels`)와 AI 작업 기억·재개용 표준 라벨 8개(`ai_standard_labels`: `status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`·`prio:high`·`prio:low`·`followup`·`needs-decision`)로 구성한다.
+`start`는 분류·보조 라벨을 구성하고 누락된 AI 표준 라벨 8개를 비파괴로 보충한다. 이번 버전으로 새로 만든 저장소에만 미사용 기본 라벨 정리를 최초 한 번 적용한다.
+AI 표준 라벨 동기화(`start`·`upgrade`·`sync-labels`)는 기존 저장소 라벨 전체를 페이지네이션까지 조회해 대소문자 무시로 비교한 뒤 누락된 항목만 생성하며, `--force`나 덮어쓰기(`PATCH`)·삭제(`DELETE`)를 수행하지 않는다.
+기존 저장소에 라벨만 보충할 때는 `gon-workflow sync-labels --repo OWNER/REPO`(또는 로컬 저장소 경로 지정, 미리보기는 `--dry-run`)를 실행한다.
 정리 완료 후 사용자가 같은 이름의 라벨을 다시 만들어도 삭제하지 않는다. 이전 버전의 생성 기록만 있으면 정리·저장소 옵션·보호 설정을 소급 적용하지 않는다.
 닫힌 이슈·PR까지 포함해 사용 여부를 조회하고, 조회 실패 시 해당 라벨을 삭제하지 않는다.
 [GitHub Issues API](https://docs.github.com/en/rest/issues/issues#list-repository-issues)는 PR도 반환하므로 과거 분류를 보존할 수 있다.
-일반 기존 저장소에 표준을 도입할 때는 기존 라벨을 삭제하지 않는다. 표준 9개와 같은 이름의 색·설명은 중앙 정책을 따른다.
+일반 기존 저장소에 표준을 도입할 때는 기존 라벨을 삭제하지 않는다. 분류·보조 라벨 8개는 중앙 정책을 따르고, AI 표준 라벨 8개는 기존 라벨의 이름 대소문자·색·설명을 보존한 채 누락분만 추가한다.
 
 새로 만든 공개 저장소는 main에 PR, configuration CI 통과, 리뷰 대화 해결을 요구한다.
 관리자도 적용 대상이며 강제 푸시와 main 삭제를 막는다. 개인 저장소라 필수 승인 인원은 0명이다.

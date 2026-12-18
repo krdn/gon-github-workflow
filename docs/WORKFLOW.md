@@ -19,7 +19,7 @@ status를 reviewed로 바꾸고 `gon-workflow implementation-ready .`로 24시�
 이 검사는 출처의 진실성·기술 호환성·AI 실행 성공을 증명하지 않는다.
 첫 이슈의 목표를 구체화하고, 큰 작업은 하위 이슈와 의존 관계를 사용한다.
 이슈에는 type:feature·type:bug·type:docs·type:research·type:maintenance 중 맞는 종류를 붙인다.
-필요할 때 priority:high·status:blocked·needs:input·workflow:ai를 추가한다. 일반 진행 상태는 Project에서 관리한다.
+AI 작업 기억·재개에는 상호 배타 상태 라벨(`status:ready`·`status:in-progress`·`status:in-review`·`status:blocked`)과 `prio:high`·`prio:low`·`followup`·`needs-decision`을 함께 사용한다(`priority:high`·`needs:input`·`workflow:ai` 보조 라벨 병행 가능). 일반 진행 보기는 Project를 함께 활용한다.
 새 공개 저장소의 main은 PR·configuration 검사·리뷰 대화 해결을 요구하며 강제 푸시·삭제를 차단한다.
 
 ## 비밀정보와 인프라 접근
