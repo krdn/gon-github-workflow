@@ -18,6 +18,8 @@
 `scripts`, `templates`, `skills`, `.github`, `bin` 검색 결과 5개 원본은 `scripts/workflow.py`의 `SOURCES` 추적 선언과 lock 파일 외에 설치·실행·임포트 경로가 없다.
 이 저장소는 원본 5개를 번들 설치하는 래퍼가 아니라, 개념 계약([조합 분석](analysis.md))과 선택적 원격 엔진 안내([원격 엔진 계약](engines.md))를 유지한다.
 
+- **루트 `upstreams.lock.json`과 `.github/upstreams.lock.json`의 역할 구분**: `git grep -n 'upstreams\.lock\.json' -- scripts templates skills .github bin tests`로 확인한 결과, 중앙 저장소의 모든 검증·갱신·소비 프로젝트 초기화 경로(`check`, `upgrade`, `validate`, `record-review`, `validate_review`, `prepare_project`, `propose_update.py`, `.github/workflows/ci.yml`, `.github/workflows/upstreams.yml`)는 루트 `upstreams.lock.json`만 읽는다. `.github/upstreams.lock.json`은 최초 부트스트랩 시 생성된 소비자 형식 잠금 사본으로 `.github/start-check.json`(`lock_sha256` `115b25a2…`)과 해시 쌍을 이루며, 소비자 프로젝트에 복사되지 않고 중앙 워크플로에서도 읽지 않는다. 따라서 기존 PR #14·#18과 동일하게 `.github/upstreams.lock.json`을 보존해 `implementation-ready` 해시 쌍 정합성을 유지한다.
+
 ## 1. `claude-code-action` (`v1`: `f3b070c8` → `bbf0250c`, `v1.0.298`)
 
 - **공식 변경 근거**: [비교 39커밋·81파일](https://github.com/anthropics/claude-code-action/compare/f3b070c88125d33dbae5653df5f143101d4ea9dc...bbf0250c9672175517039bce8e01e0ec1dfc7b23), [v1.0.298 릴리스](https://github.com/anthropics/claude-code-action/releases/tag/v1.0.298) (2026-12-12, `v1` 태그와 동일 SHA).
@@ -31,7 +33,7 @@
 
 ## 2. `gh-aw` (`v1.2.2` → `v1.4.8`)
 
-- **공식 변경 근거**: [v1.4.8 릴리스](https://github.com/github/gh-aw/releases/tag/v1.4.8) (2026-12-05, `v1.2.2` 이후 첫 정식 릴리스; 중간 `v1.2.3`~`v1.4.5`는 prerelease, `v1.5.x`도 prerelease이므로 정책상 제외), [코드 비교](https://github.com/github/gh-aw/compare/399a445fe2d8926c616b54b1b82a16b5b2be4445...8320375318b28229673a6b518c5208d774f7f30c) (1,440커밋), [README 비교](https://github.com/github/gh-aw/compare/f955a95d385b8d6cb668cfc28fb6ea49b4d12845...d4ed343ec11f27faba4f1dd026eac6381c6ce49b).
+- **공식 변경 근거**: [v1.4.8 릴리스](https://github.com/github/gh-aw/releases/tag/v1.4.8) (2026-12-05, `v1.2.2` 이후 첫 정식 릴리스; 중간 `v1.2.3`·`v1.3.0`·`v1.3.1`·`v1.4.0`·`v1.4.1`·`v1.4.2`·`v1.4.4`·`v1.4.5`·`v1.4.6`은 모두 prerelease이며 `v1.4.3`·`v1.4.7` 릴리스 없음, 이후 `v1.4.9`~`v1.4.15`·`v1.5.x`도 prerelease이므로 정책상 제외), [코드 비교](https://github.com/github/gh-aw/compare/399a445fe2d8926c616b54b1b82a16b5b2be4445...8320375318b28229673a6b518c5208d774f7f30c) (1,440커밋), [README 비교](https://github.com/github/gh-aw/compare/f955a95d385b8d6cb668cfc28fb6ea49b4d12845...d4ed343ec11f27faba4f1dd026eac6381c6ce49b).
   - README 본문 변경은 Quick Start의 `.github/aw/install.md` 안내 추가와 커뮤니티 기여자 목록 갱신뿐이며, `gh extension install github/gh-aw` 명령 구조는 유지된다.
 - **사용 경로·호환성**: [원격 엔진 계약](engines.md)의 선택 항목이며 기본 템플릿·스크립트·워크플로에서 설치·실행하지 않는다. 기존 안내(`--pin <잠긴 ref>`, `gh aw compile`, lock workflow PR 포함, 읽기/쓰기 분리)와 충돌하지 않는다.
 - **권한·공급망·기본 동작 영향** (`v1.2.3`~`v1.4.8` 누적 주요 변경):
@@ -61,6 +63,6 @@
 
 ## 반영 범위 및 검증 요약
 
-- **최소 반영**: 정식 `python3 scripts/workflow.py upgrade`로 `upstreams.lock.json`을 최신 4종 고정 참조로 갱신하고, 검토·작업·인수인계 문서를 갱신한다. `scripts/`, `templates/`, `skills/`, `.github/` 코드는 호환성 영향이 없어 변경하지 않는다.
-- **검증 및 리뷰 게이트 상태**: 변경 전 차단 재현(`check` exit 2, 격리 `prepare_project` 차단)과 변경 후 해소(`check` exit 0, 격리 환경에서 리뷰 바인딩 시 `prepare_project` 성공·기존 사용자 설정 보존·미반영 변경 검출 유지), 전체 단위 테스트(`unittest` 122건), `validate`(잠금 형식), 상대 링크 및 `git diff --check`를 직접 확인했다. 기본 독립 외부 리뷰는 구독·결제 상태 오류로 미완료이므로 `record-review`를 실행하지 않았고, `upstream-review.json`은 미갱신 상태이며 `validate --reviewed`는 의도대로 실패를 유지한다. 상세 결과는 [검토 기록](review.md)에 남긴다.
-- **로컬 CLI·원격 `main` 차이**: 전역 설치된 `gon-workflow`는 중앙 `main` 체크아웃을 참조한다. 본 초안 PR이 독립 리뷰 완료·CI 통과·승인 후 `main`에 병합되기 전에는 전역 `gon-workflow start`/`check`가 기존 `main`(`e618dc8`) 기준으로 차단된다. 병합 후 `gon-workflow start`는 중앙 `main`이 clean 상태일 때 `origin/main`을 fast-forward 갱신하며, 수동 `check` 전에는 중앙 체크아웃을 `git pull --ff-only origin main`으로 동기화해야 한다.
+- **최소 반영**: 정식 `python3 scripts/workflow.py upgrade`로 `upstreams.lock.json`을 최신 4종 고정 참조로 갱신하고, 검토·작업·인수인계 문서와 `upstream-review.json`만 갱신한다. `scripts/`, `templates/`, `skills/`, `.github/` 코드는 호환성 영향이 없어 변경하지 않는다.
+- **검증 및 독립 리뷰 상태**: 변경 전 차단 재현(`check` exit 2, 격리 `prepare_project` 차단)과 변경 후 해소(`check` exit 0, `record-review` 후 격리 `prepare_project` 성공·기존 사용자 설정 보존·미반영 변경 검출 유지), 전체 단위 테스트(`unittest` 122건), `validate --reviewed`, 상대 링크 및 `git diff --check`를 확인한다. 독립 외부 리뷰(`claude-opus-5-5-high`, effort `high`, `agy` 기본 포함 할당량·초과 크레딧 비활성화) 결과와 지적 처리는 [검토 기록](review.md)에 남기고 `upstream-review.json`으로 잠금과 연결한다.
+- **로컬 CLI·원격 `main` 차이**: 전역 설치된 `gon-workflow`는 중앙 `main` 체크아웃을 참조한다. 본 초안 PR이 CI 통과·소유자 승인 후 `main`에 병합되기 전에는 전역 `gon-workflow start`/`check`가 기존 `main`(`e618dc8`) 기준으로 차단된다. 병합 후 `gon-workflow start`는 중앙 `main`이 clean 상태일 때 `origin/main`을 fast-forward 갱신하며, 수동 `check` 전에는 중앙 체크아웃을 `git pull --ff-only origin main`으로 동기화해야 한다.
