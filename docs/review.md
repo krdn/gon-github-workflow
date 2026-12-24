@@ -91,3 +91,46 @@ Claude Code Action·SDK 자체 실행과 주식 프로젝트 기능은 검증하
 - 영향 문서 SHA-256: `d6a5810c20d9e25d2919feab8ee9369bdab8f8a0400ce1ce76f265af3c1116cf`
 - 외부 리뷰 입력 SHA-256: `1045e5240ff2223951657751b8cdae8117750ca7ca5e032dc6799f79d9517c32`
 - 외부 리뷰 응답 SHA-256: `499d4c0f18a3bb7508e1823c0cf451154d42bf06841b0c976ee585fe3ced8c58`
+
+
+## 2026-12-24 원본 갱신
+
+[#37](https://github.com/krdn/gon-github-workflow/issues/37)은 시작 게이트를 차단하던 미반영 upstream 4종(`claude-code-action` `v1` `bbf0250c` / `v1.0.298`, `gh-aw` `v1.4.8`, `gsd-core` `v1.25.0`, `spec-kit` `v1.5.1`)을 검토해 `upstreams.lock.json`에 반영한다. `ccpm`은 커밋과 README 해시 모두 변경이 없다. 기존 오래된 2종 자동 초안 [PR #29](https://github.com/krdn/gon-github-workflow/pull/29)는 유지한 채 최신 `main` 기준 별도 검토 초안 PR로 올린다.
+
+[영향 검토](upstream-update.md)는 4종 모두 본 저장소의 실행·설치 경로가 없음을 코드 검색으로 확인하고, `scripts/`·`templates/`·`skills/`·`.github/` 수정 없이 잠금과 검토 문서만 최소 반영하기로 판단했다.
+
+```text
+git grep -n -E 'ccpm|spec-kit|gsd-core|gh-aw|claude-code-action|claude-agent-sdk|open-gsd|automazeio' -- scripts templates skills .github bin
+scripts/workflow.py:19:    'ccpm': 'automazeio/ccpm',
+scripts/workflow.py:20:    'spec-kit': 'github/spec-kit',
+scripts/workflow.py:21:    'gsd-core': 'open-gsd/gsd-core',
+scripts/workflow.py:22:    'gh-aw': 'github/gh-aw',
+scripts/workflow.py:23:    'claude-code-action': 'anthropics/claude-code-action',
+(및 초기 부트스트랩 잠금 파일 `.github/upstreams.lock.json`)
+```
+
+### 직접 점검 결과
+
+- 변경 전 차단 재현: `python3 -B scripts/workflow.py check` 종료코드 2(`["claude-code-action", "gh-aw", "gsd-core", "spec-kit"]`), 격리 임시 경로 `prepare_project`에서 동일 4종 미반영 차단 확인.
+- 정식 갱신: `python3 -B scripts/workflow.py upgrade`로 `upstreams.lock.json` 갱신 확인(중앙 저장소 라벨·기본 설정·Ruleset 변경 없음).
+- 단위 테스트: `python3 -B -m unittest discover -s tests -v` 122/122 통과.
+- 변경 후 점검: `python3 -B scripts/workflow.py check` 종료코드 0(`changed: []`), `python3 -B scripts/workflow.py validate` 잠금 형식 검증 통과.
+- 격리 임시 환경 검증(실제 신규 GitHub 저장소 생성·공유 설정 변경 없음):
+  - 미검토 잠금 상태에서 `prepare_project` 차단 확인.
+  - 임시 복사본에 리뷰를 바인딩한 조건에서 실네트워크 `prepare_project` 성공(`upstreams_current`, 잠금 일치, 관리·시드 템플릿 전체 생성).
+  - 기존 사용자 설정(`.infisical.yaml`, `docs/STATE.md`, `.claude/settings.local.json`, `.codex/config.toml`) 보존 및 관리 파일(`docs/WORKFLOW.md`) 수정 시 충돌 차단 유지.
+  - 4종 각각의 SHA 및 README 해시 드리프트 검출과 실네트워크 `prepare_project` 차단 유지.
+- 문서 상대 링크 검사 및 `git diff --check` 통과.
+
+### 독립 외부 리뷰 및 게이트 상태 (미완료)
+
+- 기본 독립 외부 리뷰(`claude-opus-5-5`, effort `high`) 호출이 외부 리뷰 제공자의 구독·결제 상태 오류로 실패해 독립 외부 리뷰를 완료하지 못했다.
+- 외부 리뷰 지침에 따라 다른 모델·제공자로 자동 대체하지 않았고, 자체 점검을 독립 외부 승인으로 대체하지 않는다.
+- 이에 따라 `record-review`를 실행하지 않았으며 `upstream-review.json`은 이전 `main` 잠금 해시를 그대로 유지한다.
+- `python3 -B scripts/workflow.py validate --reviewed`는 의도대로 실패(`원본 버전에 대한 영향 검토가 미완료입니다.`)한다. 독립 외부 리뷰를 마친 뒤 `docs/review.md` 확정 → `record-review` → `validate --reviewed` → PR CI 재확인 전까지 병합을 차단한다.
+
+### 한계
+
+- `claude-code-action`, `gh-aw`, `gsd-core`, `spec-kit`의 실제 런타임 실행·컴파일 검증은 본 저장소 검증 범위에 포함하지 않는다.
+- 영향 문서 SHA-256: `be20c7e29e4a1ee81e71c72511055f94d9ee9e902a0d0de5161a79a878a5b633`
+- 잠금 정규화 SHA-256(`lock_hash`): `364251e954a1c2bd2e7d8d8c0c389515186702bccdcaa60aa74af1748ea6d3ba`
